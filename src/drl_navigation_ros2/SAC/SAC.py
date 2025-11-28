@@ -4,6 +4,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from statistics import mean
+from collections import deque
 import SAC.SAC_utils as utils
 from SAC.SAC_critic import DoubleQCritic as critic_model
 from SAC.SAC_actor import DiagGaussianActor as actor_model
@@ -32,6 +33,9 @@ class SAC(object):
         critic_target_update_frequency=2,
         learnable_temperature=True,
         save_every=0,
+        save_best=False,
+        save_best_by="average",
+        reward_window=100,
         load_model=False,
         log_dist_and_hist = False,
         save_directory=Path("src/drl_navigation_ros2/models/SAC"),
@@ -50,9 +54,20 @@ class SAC(object):
         self.critic_target_update_frequency = critic_target_update_frequency
         self.learnable_temperature = learnable_temperature
         self.save_every = save_every
+        # Best-model saving configuration
+        self.save_best = save_best
+        # 'average' uses the moving average over `reward_window` recent batch rewards
+        # 'cumulative' uses accumulated batch-mean reward over time
+        self.save_best_by = save_best_by
+        self.reward_window = reward_window
+        self._reward_deque = deque(maxlen=self.reward_window)
+        self._cumulative_reward = 0.0
+        self._best_metric = -np.inf
+        self._best_step = None
         self.model_name = model_name
         self.save_directory = save_directory
         self.log_dist_and_hist = log_dist_and_hist
+        
 
         self.train_metrics_dict = { "train_critic/loss_av": [],
                                     "train_actor/loss_av": [],
@@ -114,11 +129,13 @@ class SAC(object):
         self.writer = SummaryWriter()
 
     def save(self, filename, directory):
-        torch.save(self.actor.state_dict(), "%s/%s_actor.pth" % (directory, filename))
-        torch.save(self.critic.state_dict(), "%s/%s_critic.pth" % (directory, filename))
+        # ensure directory exists
+        dir_path = Path(directory)
+        dir_path.mkdir(parents=True, exist_ok=True)
+        torch.save(self.actor.state_dict(), str(dir_path / f"{filename}_actor.pth"))
+        torch.save(self.critic.state_dict(), str(dir_path / f"{filename}_critic.pth"))
         torch.save(
-            self.critic_target.state_dict(),
-            "%s/%s_critic_target.pth" % (directory, filename),
+            self.critic_target.state_dict(), str(dir_path / f"{filename}_critic_target.pth")
         )
 
     def load(self, filename, directory):
@@ -147,6 +164,29 @@ class SAC(object):
 
         if self.save_every > 0 and self.step % self.save_every == 0:
             self.save(filename=self.model_name, directory=self.save_directory)
+
+        # Check and save best model if configured
+        if self.save_best:
+            # determine current metric
+            current_metric = None
+            if self.save_best_by == "average":
+                if len(self._reward_deque) > 0:
+                    current_metric = mean(self._reward_deque)
+                else:
+                    # fallback to last batch metric if deque empty
+                    current_metric = None
+            elif self.save_best_by == "cumulative":
+                current_metric = self._cumulative_reward
+
+            if current_metric is not None:
+                # higher is better for reward metrics
+                if current_metric > self._best_metric:
+                    self._best_metric = current_metric
+                    self._best_step = self.step
+                    best_name = f"{self.model_name}_best"
+                    self.save(filename=best_name, directory=self.save_directory)
+                    self.writer.add_scalar("best_metric/value", current_metric, self.step)
+                    print(f"New best model saved: {best_name} at step {self.step} (metric={current_metric})")
 
     @property
     def alpha(self):
@@ -241,8 +281,17 @@ class SAC(object):
         action = torch.Tensor(batch_actions).to(self.device)
         reward = torch.Tensor(batch_rewards).to(self.device)
         done = torch.Tensor(batch_dones).to(self.device)
-        self.train_metrics_dict["train/batch_reward_av"].append(batch_rewards.mean().item())
-        self.writer.add_scalar("train/batch_reward", batch_rewards.mean(), step)
+        batch_mean_reward = batch_rewards.mean().item()
+        self.train_metrics_dict["train/batch_reward_av"].append(batch_mean_reward)
+        self.writer.add_scalar("train/batch_reward", batch_mean_reward, step)
+        # update best-model tracking statistics
+        try:
+            # update deque (moving average) and cumulative reward
+            self._reward_deque.append(batch_mean_reward)
+            self._cumulative_reward += batch_mean_reward
+        except Exception:
+            # if attributes not present (defensive), skip
+            pass
 
         self.update_critic(state, action, reward, next_state, done, step)
 

@@ -1,3 +1,4 @@
+import time
 import rclpy
 from rclpy.node import Node
 from sensor_msgs.msg import LaserScan
@@ -145,14 +146,50 @@ class SetModelStateClient(Node):
         super().__init__("set_entity_state_client")
         self.get_logger().set_level(SEVERITY)
         self.client = self.create_client(SetEntityState, "/gazebo/set_entity_state")
+        # 等待服务可用
         while not self.client.wait_for_service(timeout_sec=1.0):
-            self.get_logger().info("Service not available, waiting again...")
-        self.request = SetEntityState.Request()
+            self.get_logger().info("Service /gazebo/set_entity_state not available, waiting...")
 
-    def set_state(self, name, new_pose):
-        self.request.state.name = name
-        self.request.state.pose = new_pose
-        self.future = self.client.call_async(self.request)
+    def set_state(self, name: str, new_pose: Pose, wait_timeout: float = 1.5, retries: int = 2) -> bool:
+        """
+        尝试设置实体状态并等待服务返回。
+        返回 True 表示服务响应成功（若服务返回字段不同，请据实判断）。
+        """
+        # 构造新的 request（不要重复用同一个 request 实例）
+        req = SetEntityState.Request()
+        req.state.name = name
+        req.state.pose = new_pose
+
+        for attempt in range(1, retries + 1):
+            try:
+                future = self.client.call_async(req)
+            except Exception as e:
+                self.get_logger().error(f"Exception calling set_entity_state: {e}")
+                time.sleep(0.1)
+                continue
+
+            # 等待 future 完成（使用 spin_until_future_complete 简洁）
+            rclpy.spin_until_future_complete(self, future, timeout_sec=wait_timeout)
+
+            if future.done():
+                try:
+                    res = future.result()
+                except Exception as e:
+                    self.get_logger().error(f"Exception getting set_state result: {e}")
+                    time.sleep(0.1)
+                    continue
+
+                # 不同的 service 返回字段可能不同：请根据返回结构判断是否成功
+                # SetEntityState 没有统一 success 字段，这里仅打印并返回 True
+                self.get_logger().info(f"SetEntityState attempt {attempt} response: {res}")
+                return True
+            else:
+                self.get_logger().warn(f"SetEntityState attempt {attempt} timed out after {wait_timeout}s")
+                time.sleep(0.1)
+
+        self.get_logger().error("Failed to set entity state after retries")
+        return False
+
 
 
 class CmdVelPublisher(Node):

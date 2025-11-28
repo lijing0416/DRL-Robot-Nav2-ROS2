@@ -12,6 +12,7 @@ from pretrain_utils import Pretraining
 
 def main(args=None):
     """Main training function"""
+    episode_reward = 0 
     action_dim = 2  # number of actions produced by the model
     max_action = 1  # maximum absolute value of output actions
     state_dim = 25  # number of input values in the neural network (vector length of state input)
@@ -19,21 +20,22 @@ def main(args=None):
         "cuda" if torch.cuda.is_available() else "cpu"
     )  # using cuda if it is available, cpu otherwise
     nr_eval_episodes = 10  # how many episodes to use to run evaluation
-    max_epochs = 100  # max number of epochs
+    max_epochs = 10  # max number of epochs
     epoch = 0  # starting epoch number
-    episodes_per_epoch = 70  # how many episodes to run in single epoch
+    episodes_per_epoch = 100  # how many episodes to run in single epoch
     episode = 0  # starting episode number
     train_every_n = 2  # train and update network parameters every n episodes
     training_iterations = 500  # how many batches to use for single training cycle
     batch_size = 40  # batch size for each training iteration
-    max_steps = 300  # maximum number of steps in single episode
+    max_steps = 1000  # maximum number of steps in single episode
     steps = 0  # starting step number
     load_saved_buffer = True  # whether to load experiences from assets/data.yml
     pretrain = True  # whether to use the loaded experiences to pre-train the model (load_saved_buffer must be True)
     pretraining_iterations = (
         50  # number of training iterations to run during pre-training
     )
-    save_every = 100  # save the model every n training cycles
+    save_every = 5 # save the model every n training cycles
+    save_dir = "src/drl_navigation_ros2/models/SAC"
 
     model = SAC(
         state_dim=state_dim,
@@ -41,8 +43,11 @@ def main(args=None):
         max_action=max_action,
         device=device,
         save_every=save_every,
-        load_model=False,
-    )  # instantiate a model
+        load_model=False,                      # 加载已有模型权重
+        model_name="SAC",                     # 模型文件名
+        load_directory=Path("src/drl_navigation_ros2/models/SAC")  # 权重所在文件夹
+    )
+
 
     ros = ROS_env()  # instantiate ROS environment
     eval_scenarios = record_eval_positions(
@@ -68,7 +73,7 @@ def main(args=None):
             )  # run pre-training
     else:
         replay_buffer = ReplayBuffer(
-            buffer_size=5e3, random_seed=42
+            buffer_size=5e4, random_seed=42
         )  # if not experiences are loaded, instantiate an empty buffer
 
     latest_scan, distance, cos, sin, collision, goal, a, reward = ros.step(
@@ -80,11 +85,7 @@ def main(args=None):
             latest_scan, distance, cos, sin, collision, goal, a
         )  # get state a state representation from returned data from the environment
         action = model.get_action(state, True)  # get an action from the model
-        a_in = [
-            (action[0] + 1) / 2,
-            action[1],
-        ]  # clip linear velocity to [0, 0.5] m/s range
-
+        a_in = [(action[0] + 1) /2,action[1]/2,]  # clip linear velocity to [0, 0.5] m/s rang
         latest_scan, distance, cos, sin, collision, goal, a, reward = ros.step(
             lin_velocity=a_in[0], ang_velocity=a_in[1]
         )  # get data from the environment
@@ -94,10 +95,12 @@ def main(args=None):
         replay_buffer.add(
             state, action, reward, terminal, next_state
         )  # add experience to the replay buffer
-
+        episode_reward += reward
         if (
             terminal or steps == max_steps
         ):  # reset environment of terminal stat ereached, or max_steps were taken
+            print(f"Episode {episode} total reward: {episode_reward}")
+            episode_reward = 0 
             latest_scan, distance, cos, sin, collision, goal, a, reward = ros.reset()
             episode += 1
             if episode % train_every_n == 0:
@@ -123,7 +126,9 @@ def main(args=None):
                 epoch=epoch,
                 max_steps=max_steps,
             )  # run evaluation
-
+            if epoch % save_every == 0:
+                print(f"Saving model at epoch {epoch}")
+                model.save(filename=f"SAC_epoch{epoch}", directory=save_dir)
 
 def eval(model, env, scenarios, epoch, max_steps):
     """Function to run evaluation"""
@@ -162,6 +167,7 @@ def eval(model, env, scenarios, epoch, max_steps):
     model.writer.add_scalar("eval/avg_reward", avg_reward, epoch)
     model.writer.add_scalar("eval/avg_col", avg_col, epoch)
     model.writer.add_scalar("eval/avg_goal", avg_goal, epoch)
+    
 
 
 if __name__ == "__main__":

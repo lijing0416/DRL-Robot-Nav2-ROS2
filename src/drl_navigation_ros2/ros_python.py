@@ -13,7 +13,7 @@ from ros_nodes import (
 import numpy as np
 from geometry_msgs.msg import Pose, Twist
 from squaternion import Quaternion
-
+from gazebo_msgs.msg import ModelStates
 
 class ROS_env:
     def __init__(
@@ -46,6 +46,9 @@ class ROS_env:
         self.target_reached_delta = target_reached_delta
         self.collision_delta = collision_delta
         self.target = self.set_target_position([0.0, 0.0])
+        self.robot_model_name = "turtlebot3_burger"
+        print(f"Robot model set to: {self.robot_model_name}")
+        self.last_distance = None
 
     def step(self, lin_velocity=0.0, ang_velocity=0.1):
         self.cmd_vel_publisher.publish_cmd_vel(lin_velocity, ang_velocity)
@@ -66,17 +69,23 @@ class ROS_env:
         collision = self.check_collision(latest_scan)
         goal = self.check_target(distance, collision)
         action = [lin_velocity, ang_velocity]
-        reward = self.get_reward(goal, collision, action, latest_scan)
+        reward = self.get_reward(goal, collision, action, latest_scan, distance)
 
         return latest_scan, distance, cos, sin, collision, goal, action, reward
 
     def reset(self):
+        # 1. 先重置世界
         self.world_reset.reset_world()
-        action = [0.0, 0.0]
-        self.cmd_vel_publisher.publish_cmd_vel(
-            linear_velocity=action[0], angular_velocity=action[1]
-        )
+        time.sleep(1.0)  # <-- 等 Gazebo 真正完成重置
 
+        # 2. 暂时解除物理暂停，保证 set_state 能生效
+        self.physics_client.unpause_physics()
+        time.sleep(0.2)
+
+        # 3. 停止小车运动
+        self.cmd_vel_publisher.publish_cmd_vel(0.0, 0.0)
+
+        # 4. 重置障碍物 + 小车位置 + 目标
         self.element_positions = [
             [-2.93, 3.17],
             [2.86, -3.0],
@@ -84,13 +93,17 @@ class ROS_env:
             [2.83, 2.93],
         ]
         self.set_positions()
-
         self.publish_target.publish(self.target[0], self.target[1])
 
+        # 5. 再暂停仿真
+        self.physics_client.pause_physics()
+
+        # 6. 获取最新状态
         latest_scan, distance, cos, sin, _, _, action, reward = self.step(
-            lin_velocity=action[0], ang_velocity=action[1]
+            lin_velocity=0.0, ang_velocity=0.0
         )
-        return latest_scan, distance, cos, sin, False, False, action, reward
+        return latest_scan, distance, cos, sin, False, False, [0.0, 0.0], reward
+
 
     def eval(self, scenario):
         self.cmd_vel_publisher.publish_cmd_vel(0.0, 0.0)
@@ -125,6 +138,7 @@ class ROS_env:
             )
             pos = self.check_position(x, y, 1.2)
         self.element_positions.append([x, y])
+        print("Target position set to: "f"{x:.2f}, {y:.2f}")
         return [x, y]
 
     def set_random_position(self, name):
@@ -144,7 +158,10 @@ class ROS_env:
             x = np.random.uniform(-4.0, 4.0)
             y = np.random.uniform(-4.0, 4.0)
             pos = self.check_position(x, y, 1.8)
-        self.set_position("turtlebot3_waffle", x, y, angle)
+        model_name = getattr(self, "robot_model_name", "turtlebot3_burger")
+        self.set_position(model_name, x, y, angle)
+        print("Robot position set to: "f"{x:.2f}, {y:.2f}")
+        self.element_positions.append([x, y])
         return x, y
 
     def set_position(self, name, x, y, angle):
@@ -158,8 +175,16 @@ class ROS_env:
         pose.orientation.z = quaternion.z
         pose.orientation.w = quaternion.w
 
-        self.robot_state_publisher.set_state(name, pose)
-        rclpy.spin_once(self.robot_state_publisher)
+        # 尝试设置位置
+        success = self.robot_state_publisher.set_state(name, pose)
+        if not success:
+            # 再重试一次，并在失败时记录
+            time.sleep(0.1)
+            success = self.robot_state_publisher.set_state(name, pose)
+            if not success:
+                print(f"[WARN] set_position failed for {name} -> ({x:.2f}, {y:.2f}, {angle:.2f})")
+        else:
+            print(f"Set {name} to ({x:.2f}, {y:.2f}, {angle:.2f}) succeeded")
 
     def set_positions(self):
         for i in range(4, 8):
@@ -210,16 +235,45 @@ class ROS_env:
         cos, sin = self.cossin(pose_vector, goal_vector)
 
         return distance, cos, sin, angle
-
-    @staticmethod
-    def get_reward(goal, collision, action, laser_scan):
+    
+    def get_reward(self, goal, collision, action, laser_scan, distance):
+        """
+        简单奖励函数：
+        - 到达目标：+100
+        - 碰撞：-100
+        - 向目标靠近奖励：根据距离差
+        - 鼓励前进：线速度正向奖励
+        - 轻微惩罚离障碍太近（可选）
+        """
         if goal:
+            print("Goal reached!")
             return 100.0
-        elif collision:
+        if collision:
+            print("Collision occurred!")
             return -100.0
-        else:
-            r3 = lambda x: 1.35 - x if x < 1.35 else 0.0
-            return action[0] - abs(action[1]) / 2 - r3(min(laser_scan)) / 2
+
+        # 初始化 last_distance（第一次调用时）
+        if self.last_distance is None:
+            self.last_distance = distance
+
+        # 靠近目标的奖励
+        progress_reward = self.last_distance - distance
+        self.last_distance = distance
+
+        # 前进速度奖励
+        move_reward = 0.5 * action[0]  # 可以调整比例
+
+        # 离障碍太近轻微惩罚（可选）
+        center_scan = np.mean(laser_scan[len(laser_scan)//3 : 2*len(laser_scan)//3])
+        safe_penalty = 0.0
+        if center_scan < 0.2:  # 太近才惩罚
+            safe_penalty = 5
+
+        # 总奖励
+        reward = move_reward + progress_reward*10 - safe_penalty
+        return reward
+
+
 
     @staticmethod
     def cossin(vec1, vec2):
@@ -229,3 +283,4 @@ class ROS_env:
         sin = np.cross(vec1, vec2).item()
 
         return cos, sin
+    
